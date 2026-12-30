@@ -10,8 +10,12 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const PROJECT_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const ISSUE_TITLE = 'Scanner alert: saunas returning no data';
 
+// Saunas that are still scraped but never alerted on.
+const NO_ALERT = new Set(['Sunnd Sauna']);
+
 export function findBroken(saunaNames, docs) {
   return saunaNames
+    .filter((name) => !NO_ALERT.has(name))
     .map((name) => {
       const doc = docs.find((d) => d.saunaName === name);
       if (!doc) return { name, reason: 'no output (the run stopped before it finished)' };
@@ -58,8 +62,10 @@ function main() {
   const broken = findBroken(names, docs);
   console.log(broken.length ? `Broken scanners: ${broken.map((b) => b.name).join(', ')}` : 'All scanners returned data.');
 
+  // The REST list, not `gh issue list --author`, which missed the open alert
+  // and led to a duplicate.
   const issue = JSON.parse(
-    gh(['issue', 'list', '--state', 'open', '--author', 'app/github-actions', '--json', 'number,title,body']),
+    gh(['api', 'repos/{owner}/{repo}/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100']),
   ).find((i) => i.title === ISSUE_TITLE);
 
   const action = planAlert(broken, issue);
