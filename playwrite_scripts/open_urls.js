@@ -772,8 +772,8 @@ const SITE_ADAPTERS = {
           const raw = aria || text;
           if (!raw) continue;
           // Common: "11:00, 6 spots left" or button text containing time + spots
-          const m = String(raw).match(/(\d{1,2}:\d{2})/);
-          const time = m ? m[1] : null;
+          const m = String(raw).match(/\d{1,2}:\d{2}(?:\s*[ap]m\b)?/i);
+          const time = m ? normalizeTimeStr(m[0]) : null;
 
           let spotsText = null;
           const m2 = String(raw).match(/(\d+\s+spots?\s+left|no\s+spots?\s+left|full)/i);
@@ -984,8 +984,8 @@ const SITE_ADAPTERS = {
         for (const { aria, text } of slotData) {
           const raw = aria || text;
           if (!raw) continue;
-          const m = String(raw).match(/(\d{1,2}:\d{2})/);
-          const time = m ? m[1] : null;
+          const m = String(raw).match(/\d{1,2}:\d{2}(?:\s*[ap]m\b)?/i);
+          const time = m ? normalizeTimeStr(m[0]) : null;
 
           const isoDate = parseIsoFromWeeklyAria(raw);
           if (isoDate) {
@@ -1081,128 +1081,48 @@ const SITE_ADAPTERS = {
   },
   blackpoolSandsSauna: {
     key: 'blackpoolSandsSauna',
-    extractSelector: 'table.calendar-small',
+    // FareHarbor's embed renders from a JSON feed; read that directly rather
+    // than clicking through the calendar markup.
     async scrapePeriod(page) {
       const startedAt = Date.now();
-      const sessions = [];
+      const m = page.url().match(/\/embeds\/book\/([^/]+)\/items\/(\d+)\//);
+      if (!m) throw new Error(`Not a FareHarbor item URL: ${page.url()}`);
+      const [, company, item] = m;
+
       const today = new Date(); today.setHours(0, 0, 0, 0);
-      const cutoff = new Date(Date.now() + DAYS_AHEAD * 86_400_000);
+      const dates = Array.from({ length: DAYS_AHEAD }, (_, i) => {
+        const d = new Date(today);
+        d.setDate(d.getDate() + i);
+        return toIsoLocalDate(d);
+      });
 
-      try {
-        const urlMatch = page.url().match(/\/calendar\/(\d{4})\/(\d{2})\//);
-        let year = urlMatch ? Number(urlMatch[1]) : today.getFullYear();
-        let month = urlMatch ? Number(urlMatch[2]) : today.getMonth() + 1;
-        const urlTemplate = page.url().replace(/\/calendar\/\d{4}\/\d{2}\//, '/calendar/YYYY/MM/');
-
-        for (let guard = 0; guard < 3; guard++) {
-          const mm = String(month).padStart(2, '0');
-          const monthUrl = urlTemplate.replace('YYYY', String(year)).replace('MM', mm);
-
-          if (guard > 0) {
-            await tracedAwait(`[blackpoolSandsSauna] goto ${year}-${mm}`, () =>
-              page.goto(monthUrl, { waitUntil: 'networkidle', timeout: 30_000 }),
-            );
-          }
-
-          await tracedAwait('[blackpoolSandsSauna] wait for calendar', () =>
-            page.waitForSelector('table.calendar-small', { timeout: 30_000 }),
+      // Fetch from inside the page so the request is same-origin.
+      const availabilities = await page.evaluate(async ({ company, item, dates }) => {
+        const results = [];
+        for (const date of dates) {
+          const res = await fetch(
+            `/api/embed/${company}/availabilities-at-date/v1/?date=${date}&item_pks=${item}&allow_unlisted_items=yes`,
+            { signal: AbortSignal.timeout(15_000) },
           );
-          await page.waitForTimeout(500);
-
-          // Find available (enabled) day buttons in the current month
-          const availableDays = await page.evaluate(() => {
-            const btns = Array.from(document.querySelectorAll('table.calendar-small button.calendar-small-day.month-current'));
-            const monthNameToNum = {
-              January: 1, February: 2, March: 3, April: 4, May: 5, June: 6,
-              July: 7, August: 8, September: 9, October: 10, November: 11, December: 12,
-            };
-            return btns
-              .filter(b => !b.disabled && !b.hasAttribute('disabled'))
-              .map((b, idx) => {
-                const title = b.getAttribute('title') || b.getAttribute('aria-label') || '';
-                // e.g. "Saturday, 18 April 2026"
-                const m = title.match(/(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})/);
-                let iso = null;
-                if (m) {
-                  const day = Number(m[1]);
-                  const mon = monthNameToNum[m[2]];
-                  const yr = Number(m[3]);
-                  if (mon) {
-                    iso = `${yr}-${String(mon).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
-                  }
-                }
-                return { idx, iso, title };
-              })
-              .filter(d => d.iso);
-          });
-
-          console.log(`[blackpoolSandsSauna] month ${year}-${mm}: ${availableDays.length} available days`);
-
-          for (const day of availableDays) {
-            const d = new Date(`${day.iso}T00:00:00`);
-            if (d < today || d > cutoff) continue;
-
-            // Click the day button
-            const btn = page.locator('table.calendar-small button.calendar-small-day.month-current:not([disabled])').nth(
-              availableDays.indexOf(day),
-            );
-            try {
-              await btn.click({ force: true, timeout: 5_000 });
-            } catch (err) {
-              console.log(`[blackpoolSandsSauna] click failed for ${day.iso}: ${err.message}`);
-              continue;
-            }
-
-            // Wait for availability list to render
-            try {
-              await tracedAwait(`[blackpoolSandsSauna] wait for slots ${day.iso}`, () =>
-                page.waitForSelector('a[href*="/availability/"]', { timeout: 8_000 }),
-              );
-            } catch {
-              console.log(`[blackpoolSandsSauna] no slots rendered for ${day.iso}`);
-              continue;
-            }
-            await page.waitForTimeout(400);
-
-            const daySlots = await page.evaluate(() => {
-              const links = Array.from(document.querySelectorAll('a[href*="/availability/"]'));
-              const results = [];
-              const seen = new Set();
-              for (const a of links) {
-                const text = (a.textContent || '').replace(/\s+/g, ' ').trim();
-                if (!text) continue;
-                // Find nearest container row to get availability text
-                let container = a.closest('tr') || a.closest('li') || a.closest('div');
-                let containerText = container ? (container.textContent || '').replace(/\s+/g, ' ').trim() : text;
-                const key = `${text}|${containerText}`;
-                if (seen.has(key)) continue;
-                seen.add(key);
-                results.push({ linkText: text, containerText });
-              }
-              return results;
-            });
-
-            for (const s of daySlots) {
-              // Extract time from link text, e.g. "Saturday, 18 April 2026 @ 12pm" or "12pm"
-              const timeMatch = s.linkText.match(/(\d{1,2}(?::\d{2})?\s*(?:am|pm|AM|PM))/) ||
-                                s.linkText.match(/(\d{1,2}:\d{2})/);
-              const rawTime = timeMatch ? timeMatch[1] : null;
-              sessions.push({
-                date: day.iso,
-                time: rawTime,
-                spotsText: s.containerText,
-              });
-            }
+          if (!res.ok) throw new Error(`FareHarbor returned HTTP ${res.status} for ${date}`);
+          const body = await res.json();
+          if (!Array.isArray(body.availabilities)) {
+            throw new Error(`Unexpected FareHarbor response for ${date}`);
           }
-
-          // Advance to next month
-          month++;
-          if (month > 12) { month = 1; year++; }
-          if (new Date(year, month - 1, 1) > cutoff) break;
+          results.push(...body.availabilities);
         }
-      } catch (err) {
-        console.log(`[blackpoolSandsSauna] scrapePeriod error: ${err.message}`);
-      }
+        return results;
+      }, { company, item, dates });
+
+      const sessions = availabilities.map((a) => {
+        const [date, time] = String(a.start_at).split('T');
+        // remaining_capacity is only disclosed when a session is nearly full.
+        let spotsText = a.status;
+        if (a.status === 'waitlist') spotsText = 'Join waitlist';
+        else if (typeof a.remaining_capacity === 'number') spotsText = `${a.remaining_capacity} left`;
+        else if (a.status === 'bookable') spotsText = 'Open Session';
+        return { date, time: time.slice(0, 5), spotsText };
+      });
 
       console.log(`[blackpoolSandsSauna] scrapePeriod done: ${sessions.length} sessions in ${formatMs(Date.now() - startedAt)}`);
       return { periodLabel: null, sessions };
@@ -1527,8 +1447,11 @@ for (let i = 0; i < saunas.length; i++) {
       const message =
         e && typeof e === 'object' && 'message' in e ? String(e.message) : String(e);
       result.errors.push({ stage: `scrape_${suffix}`, message });
-      console.warn(`Warning: failed to scrape ${suffix} for ${sauna.name}. ${message}`);
     }
+  }
+
+  for (const { stage, message } of result.errors) {
+    console.warn(`Warning: ${sauna.name} [${stage}] ${message}`);
   }
 
   const outPath = path.join(OUTPUT_DIR, `${baseName}.json`);
