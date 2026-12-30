@@ -7,7 +7,8 @@ class SaunaBookingsApp {
             summary: {}
         };
         this.currentTab = 'availability';
-        this.historySelection = new Set();
+        this.viewMode = 'split';
+        this.historySelections = { split: new Set(), combined: new Set() };
         this.init();
     }
 
@@ -15,10 +16,9 @@ class SaunaBookingsApp {
         try {
             await this.loadData();
             this.setupEventListeners();
+            this.combinedData = this.buildCombinedData();
             this.renderSummary();
-            this.renderAvailability();
-            this.renderMetrics();
-            this.renderHistory();
+            this.renderViews();
             this.renderSaunas();
         } catch (error) {
             console.error('Failed to initialize app:', error);
@@ -58,6 +58,17 @@ class SaunaBookingsApp {
                 this.switchTab(tab);
             });
         });
+
+        document.querySelectorAll('#viewToggle button').forEach(button => {
+            button.addEventListener('click', () => {
+                this.viewMode = button.getAttribute('data-view');
+                document.querySelectorAll('#viewToggle button').forEach(b => {
+                    b.classList.toggle('active', b === button);
+                    b.setAttribute('aria-pressed', String(b === button));
+                });
+                this.renderViews();
+            });
+        });
     }
 
     switchTab(tabName) {
@@ -72,6 +83,138 @@ class SaunaBookingsApp {
         });
 
         this.currentTab = tabName;
+        // The split/combined choice has no effect on the sauna directory
+        document.getElementById('viewToggle').hidden = tabName === 'saunas';
+    }
+
+    get viewData() {
+        return this.viewMode === 'combined' ? this.combinedData : this.data;
+    }
+
+    renderViews() {
+        this.renderAvailability();
+        this.renderMetrics();
+        this.renderHistory();
+    }
+
+    // Same shapes as this.data, with the saunas of each group added together.
+    buildCombinedData() {
+        const { sessions = {}, saunas = [], weeklyMetrics = [], history = {} } = this.data;
+        const info = new Map(saunas.map(s => [s.sauna_name, s]));
+        const groupOf = name => info.get(name)?.group || name;
+        const partOf = name => info.get(name)?.part || name;
+
+        const members = {};
+        saunas.forEach(s => (members[groupOf(s.sauna_name)] ||= []).push(s));
+
+        const combinedSaunas = Object.entries(members).map(([group, list]) => ({
+            ...list[0],
+            sauna_name: group,
+            capacity_label: list.length > 1
+                ? `Combined: ${list.map(s => partOf(s.sauna_name)).join(', ')}`
+                : null,
+        }));
+
+        // Adds together rows that share a group, date and time
+        const mergeSlots = (bySauna, dateKey, timeKey, build) => {
+            const groups = {};
+            Object.entries(bySauna).forEach(([name, rows]) => {
+                const slots = (groups[groupOf(name)] ||= new Map());
+                rows.forEach(row => {
+                    const key = `${row[dateKey]} ${String(row[timeKey]).substring(0, 5)}`;
+                    if (!slots.has(key)) slots.set(key, []);
+                    slots.get(key).push({ ...row, name });
+                });
+            });
+            return Object.fromEntries(Object.entries(groups).map(([group, slots]) => [
+                group,
+                [...slots.entries()]
+                    .sort(([a], [b]) => a.localeCompare(b))
+                    .map(([, rows]) => build(rows, members[group]?.length > 1)),
+            ]));
+        };
+
+        // Seats only count where both capacity and spots left are known
+        const addSeats = rows => {
+            const known = rows.filter(r => r.spots_left != null && r.seats_per_session != null);
+            if (known.length === 0) {
+                return { seats_per_session: rows[0].seats_per_session, spots_left: null };
+            }
+            return {
+                seats_per_session: known.reduce((sum, r) => sum + r.seats_per_session, 0),
+                spots_left: known.reduce(
+                    (sum, r) => sum + Math.max(0, Math.min(r.spots_left, r.seats_per_session)), 0),
+            };
+        };
+
+        const combinedSessions = mergeSlots(sessions, 'session_date', 'session_time', (rows, isGroup) => ({
+            ...rows[0],
+            ...addSeats(rows),
+            is_inferred: rows.every(r => r.is_inferred),
+            detail: isGroup
+                ? rows.map(r => `${partOf(r.name)}: ${r.spots_left ?? 'unknown'} left`).join(', ')
+                : null,
+        }));
+
+        const combinedHistory = mergeSlots(history, 'date', 'time', rows => {
+            const seats = addSeats(rows);
+            const booked = seats.spots_left == null ? null : seats.seats_per_session - seats.spots_left;
+            return {
+                date: rows[0].date,
+                time: rows[0].time,
+                ...seats,
+                seats_booked: booked,
+                percent_full: booked == null ? null : (100 * booked) / seats.seats_per_session,
+            };
+        });
+
+        const weeks = {};
+        weeklyMetrics.forEach(row => {
+            const group = groupOf(row.sauna_name);
+            const week = (weeks[`${group}|${row.week_start}`] ||= {
+                sauna_name: group,
+                week_start: row.week_start,
+                week_end: row.week_end,
+                sessions: 0,
+                total_seats_available: 0,
+                total_seats_booked: 0,
+            });
+            week.sessions += row.sessions;
+            week.total_seats_available += row.total_seats_available || 0;
+            week.total_seats_booked += row.total_seats_booked || 0;
+        });
+        const combinedWeekly = Object.values(weeks)
+            .map(w => ({
+                ...w,
+                avg_percent_full: w.total_seats_available
+                    ? (100 * w.total_seats_booked) / w.total_seats_available
+                    : null,
+            }))
+            .sort((a, b) => a.sauna_name.localeCompare(b.sauna_name)
+                || b.week_start.localeCompare(a.week_start));
+
+        const byGroup = {};
+        combinedWeekly.forEach(w => (byGroup[w.sauna_name] ||= []).push(w));
+        const mean = values => values.reduce((a, b) => a + b, 0) / values.length;
+        const total = (list, key) => list.reduce((sum, w) => sum + w[key], 0);
+        const combinedOverall = Object.entries(byGroup).map(([group, list]) => ({
+            sauna_name: group,
+            avg_sessions_per_week: mean(list.map(w => w.sessions)),
+            avg_percent_full: mean(list.map(w => w.avg_percent_full).filter(p => p != null)),
+            total_seats_available: total(list, 'total_seats_available'),
+            total_seats_booked: total(list, 'total_seats_booked'),
+            earliest_week: list[list.length - 1].week_start,
+            latest_week: list[0].week_end,
+            weeks_tracked: list.length,
+        }));
+
+        return {
+            sessions: combinedSessions,
+            saunas: combinedSaunas,
+            weeklyMetrics: combinedWeekly,
+            overallMetrics: combinedOverall,
+            history: combinedHistory,
+        };
     }
 
     renderSummary() {
@@ -103,7 +246,7 @@ class SaunaBookingsApp {
 
     renderAvailability() {
         const container = document.getElementById('saunaGrid');
-        const { sessions, saunas } = this.data;
+        const { sessions, saunas } = this.viewData;
 
         if (!sessions || Object.keys(sessions).length === 0) {
             container.innerHTML = '<div class="no-sessions">No session data available</div>';
@@ -138,7 +281,7 @@ class SaunaBookingsApp {
                 <div class="sauna-card">
                     <div class="sauna-header">
                         <div class="sauna-name">${saunaName}</div>
-                        <div class="sauna-capacity">${capacity} spots per session</div>
+                        <div class="sauna-capacity">${saunaInfo?.capacity_label || `${capacity} spots per session`}</div>
                     </div>
                     <div class="sessions-container">
                         ${dateGroups || '<div class="no-sessions">No upcoming sessions</div>'}
@@ -175,7 +318,7 @@ class SaunaBookingsApp {
         const time = session.session_time.substring(0, 5); // HH:MM format
 
         return `
-            <div class="${sessionClass}">
+            <div class="${sessionClass}"${session.detail ? ` title="${this.escapeAttr(session.detail)}"` : ''}>
                 <div class="session-time">${time}</div>
                 <div class="session-spots">${spotsText}</div>
             </div>
@@ -184,7 +327,7 @@ class SaunaBookingsApp {
 
     renderMetrics() {
         const container = document.getElementById('metricsContainer');
-        const { weeklyMetrics, overallMetrics } = this.data;
+        const { weeklyMetrics, overallMetrics } = this.viewData;
 
         if (!weeklyMetrics && !overallMetrics) {
             container.innerHTML = '<div class="no-sessions">No metrics data available</div>';
@@ -287,7 +430,8 @@ class SaunaBookingsApp {
         const container = document.getElementById('historyContainer');
         if (!container) return;
 
-        const history = this.data.history || {};
+        const history = this.viewData.history || {};
+        const selection = this.historySelections[this.viewMode];
         const saunaNames = Object.keys(history).filter(n => (history[n] || []).length > 0).sort();
 
         if (saunaNames.length === 0) {
@@ -296,8 +440,8 @@ class SaunaBookingsApp {
         }
 
         // Default selection: all saunas on first render
-        if (this.historySelection.size === 0) {
-            saunaNames.forEach(n => this.historySelection.add(n));
+        if (selection.size === 0) {
+            saunaNames.forEach(n => selection.add(n));
         }
 
         // Build chip selector + body shell
@@ -319,7 +463,7 @@ class SaunaBookingsApp {
         // Render chips
         const chipRow = container.querySelector('#historyChipRow');
         chipRow.innerHTML = saunaNames.map(name => `
-            <button type="button" class="history-chip ${this.historySelection.has(name) ? 'active' : ''}" data-sauna="${this.escapeAttr(name)}">
+            <button type="button" class="history-chip ${selection.has(name) ? 'active' : ''}" data-sauna="${this.escapeAttr(name)}">
                 ${name}
             </button>
         `).join('') + `
@@ -331,23 +475,23 @@ class SaunaBookingsApp {
         chipRow.querySelectorAll('.history-chip').forEach(btn => {
             btn.addEventListener('click', () => {
                 const name = btn.getAttribute('data-sauna');
-                if (this.historySelection.has(name)) this.historySelection.delete(name);
-                else this.historySelection.add(name);
+                if (selection.has(name)) selection.delete(name);
+                else selection.add(name);
                 this.renderHistory();
             });
         });
         chipRow.querySelectorAll('.history-chip-action').forEach(btn => {
             btn.addEventListener('click', () => {
                 const action = btn.getAttribute('data-action');
-                this.historySelection.clear();
-                if (action === 'all') saunaNames.forEach(n => this.historySelection.add(n));
+                selection.clear();
+                if (action === 'all') saunaNames.forEach(n => selection.add(n));
                 this.renderHistory();
             });
         });
 
         // Render body
         const body = container.querySelector('#historyBody');
-        const selected = saunaNames.filter(n => this.historySelection.has(n));
+        const selected = saunaNames.filter(n => selection.has(n));
         if (selected.length === 0) {
             body.innerHTML = '<div class="no-sessions">Select one or more saunas above to view history.</div>';
             return;
