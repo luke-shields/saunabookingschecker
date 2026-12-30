@@ -1079,6 +1079,51 @@ const SITE_ADAPTERS = {
       return { periodLabel: periodLabel ? periodLabel.trim() : null, sessions };
     },
   },
+  // Acuity sites where one sauna's seats are sold under several appointment types.
+  // Each `slot=<appointmentTypeId>:<calendarId>` in the CSV URL is read and merged.
+  // Reads the same availability JSON the Acuity booking page itself loads.
+  acuityTimes: {
+    key: 'acuityTimes',
+    async scrapePeriod(page, sauna) {
+      const url = new URL(sauna.url);
+      const owner = url.pathname.match(/\/schedule\/([0-9a-f]+)/i)?.[1];
+      const slots = url.searchParams.getAll('slot').map((s) => s.split(':'));
+      if (!owner || slots.length === 0) {
+        throw new Error('acuityTimes URL needs /schedule/<owner> and at least one slot=<type>:<calendar>');
+      }
+
+      const byStart = new Map();
+      for (const [appointmentTypeId, calendarId] of slots) {
+        const query = new URLSearchParams({
+          owner,
+          appointmentTypeId,
+          calendarId,
+          startDate: toIsoLocalDate(new Date()),
+          maxDays: String(DAYS_AHEAD),
+          timezone: 'Europe/London',
+        });
+        const data = await page.evaluate(async (path) => {
+          const res = await fetch(path);
+          if (!res.ok) throw new Error(`HTTP ${res.status} for ${path}`);
+          return res.json();
+        }, `/api/scheduling/v1/availability/times?${query}`);
+
+        for (const [date, times] of Object.entries(data)) {
+          for (const { time, slotsAvailable } of times) {
+            byStart.set(time, {
+              date,
+              time: time.slice(11, 16),
+              spotsLeft: slotsAvailable,
+              spotsText: `${slotsAvailable} ${slotsAvailable === 1 ? 'spot' : 'spots'} left`,
+            });
+          }
+        }
+        console.log(`[acuityTimes] type=${appointmentTypeId}: ${Object.keys(data).length} days`);
+      }
+
+      return { periodLabel: null, sessions: [...byStart.values()] };
+    },
+  },
   blackpoolSandsSauna: {
     key: 'blackpoolSandsSauna',
     extractSelector: 'table.calendar-small',
@@ -1440,7 +1485,7 @@ for (let i = 0; i < saunas.length; i++) {
   try {
     const t0 = Date.now();
     const current = await tracedAwait(`[main] adapter.scrapePeriod current ${sauna.name} (${adapter.key})`, () =>
-      adapter.scrapePeriod(page),
+      adapter.scrapePeriod(page, sauna),
     );
     console.log(
       `Scraping JSON: scraped current period in ${formatMs(Date.now() - t0)} (rawSessions=${(current.sessions || []).length})`,
@@ -1509,7 +1554,7 @@ for (let i = 0; i < saunas.length; i++) {
         });
       }
 
-      const next = await adapter.scrapePeriod(page);
+      const next = await adapter.scrapePeriod(page, sauna);
       console.log(
         `Scraping JSON: scraped ${suffix} period (rawSessions=${(next.sessions || []).length})`,
       );
