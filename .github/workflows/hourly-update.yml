@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: write
+  issues: write
 
 concurrency:
   group: hourly-update
@@ -100,3 +101,11 @@ jobs:
           fi
 
           git push --force-with-lease origin "${DATA_BRANCH}:${DATA_BRANCH}"
+
+      # Opens (or updates) a GitHub issue when a scanner returns nothing, and
+      # closes it on recovery. Runs even if the update failed.
+      - name: Alert on broken scanners
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/alert_scanners.js
