@@ -3,9 +3,22 @@
 import Database from 'better-sqlite3';
 import fs from 'fs';
 import path from 'path';
+import { fileURLToPath } from 'url';
+import { parse } from 'csv-parse/sync';
 
 const DB_PATH = 'sauna_bookings.sqlite';
 const OUTPUT_DIR = 'docs';
+const GROUPS_PATH = fileURLToPath(new URL('../csvs/sauna_groups.csv', import.meta.url));
+
+// Saunas that belong together in the website's "Combined" view.
+function readGroups() {
+  const rows = parse(fs.readFileSync(GROUPS_PATH, 'utf8'), {
+    columns: true,
+    skip_empty_lines: true,
+    trim: true,
+  });
+  return new Map(rows.map((r) => [r.SaunaName, { group: r.Group, part: r.Part }]));
+}
 
 function exportData() {
   const db = new Database(DB_PATH);
@@ -43,7 +56,10 @@ function exportData() {
       ORDER BY sauna_name
     `).all();
 
-    // Export weekly metrics - get last 8 weeks of data
+    const groups = readGroups();
+    for (const sauna of saunas) Object.assign(sauna, groups.get(sauna.sauna_name));
+
+    // Export weekly metrics for every sauna (the website shows the last 8 weeks)
     const weeklyMetrics = db.prepare(`
       SELECT 
         sauna_name,
@@ -55,7 +71,6 @@ function exportData() {
         total_seats_booked
       FROM v_metrics_weekly_by_sauna
       ORDER BY sauna_name, week_start DESC
-      LIMIT 200
     `).all();
 
     // Export full historical bookings per sauna (every recorded session)
