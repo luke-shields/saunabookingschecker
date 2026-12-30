@@ -13,6 +13,10 @@ describe('scanner alerts', () => {
     ]);
   });
 
+  it('never reports excluded saunas', () => {
+    expect(findBroken(['Sunnd Sauna'], [doc('Sunnd Sauna', [])])).toEqual([]);
+  });
+
   it('only acts when the broken list changes', () => {
     const b = [{ name: 'B' }];
     expect(planAlert(b, undefined)).toBe('open');
