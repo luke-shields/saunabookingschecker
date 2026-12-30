@@ -1079,6 +1079,51 @@ const SITE_ADAPTERS = {
       return { periodLabel: periodLabel ? periodLabel.trim() : null, sessions };
     },
   },
+  // Acuity sites where one sauna's seats are sold under several appointment types.
+  // Each `slot=<appointmentTypeId>:<calendarId>` in the CSV URL is read and merged.
+  // Reads the same availability JSON the Acuity booking page itself loads.
+  acuityTimes: {
+    key: 'acuityTimes',
+    async scrapePeriod(page, sauna) {
+      const url = new URL(sauna.url);
+      const owner = url.pathname.match(/\/schedule\/([0-9a-f]+)/i)?.[1];
+      const slots = url.searchParams.getAll('slot').map((s) => s.split(':'));
+      if (!owner || slots.length === 0) {
+        throw new Error('acuityTimes URL needs /schedule/<owner> and at least one slot=<type>:<calendar>');
+      }
+
+      const byStart = new Map();
+      for (const [appointmentTypeId, calendarId] of slots) {
+        const query = new URLSearchParams({
+          owner,
+          appointmentTypeId,
+          calendarId,
+          startDate: toIsoLocalDate(new Date()),
+          maxDays: String(DAYS_AHEAD),
+          timezone: 'Europe/London',
+        });
+        const data = await page.evaluate(async (path) => {
+          const res = await fetch(path);
+          if (!res.ok) throw new Error(`HTTP ${res.status} for ${path}`);
+          return res.json();
+        }, `/api/scheduling/v1/availability/times?${query}`);
+
+        for (const [date, times] of Object.entries(data)) {
+          for (const { time, slotsAvailable } of times) {
+            byStart.set(time, {
+              date,
+              time: time.slice(11, 16),
+              spotsLeft: slotsAvailable,
+              spotsText: `${slotsAvailable} ${slotsAvailable === 1 ? 'spot' : 'spots'} left`,
+            });
+          }
+        }
+        console.log(`[acuityTimes] type=${appointmentTypeId}: ${Object.keys(data).length} days`);
+      }
+
+      return { periodLabel: null, sessions: [...byStart.values()] };
+    },
+  },
   bookasession: {
     key: 'bookasession',
     // bookasession.org is a Next.js app that ships every session instance in
@@ -1108,18 +1153,19 @@ const SITE_ADAPTERS = {
         .filter((i) =>
           String(i.location_name || '').toLowerCase().replace(/[^a-z0-9]+/g, '-') === slug &&
           i.status === 'scheduled' &&
-          !i.isHidden,
+          !i.isHidden &&
+          !i.isPrivatelyBooked, // private hire is not a communal session
         )
         .map((i) => {
           const t = Object.fromEntries(
             london.formatToParts(new Date(i.start_time)).map((p) => [p.type, p.value]),
           );
-          const spotsLeft = i.isPrivatelyBooked ? 0 : i.spotsRemaining;
+          const spotsLeft = i.spotsRemaining;
           return {
             date: `${t.year}-${t.month}-${t.day}`,
             time: `${t.hour}:${t.minute}`,
             spotsLeft,
-            spotsText: i.isPrivatelyBooked ? 'Privately booked' : `${spotsLeft} spaces left`,
+            spotsText: `${spotsLeft} spaces left`,
           };
         });
 
@@ -1380,9 +1426,15 @@ for (let i = 0; i < saunas.length; i++) {
 
   console.log(`Scraping JSON: ${sauna.name} -> ${sauna.url}`);
   console.log(`Scraping JSON: using adapter=${adapter.key}`);
-  await tracedAwait(`[main] page.goto ${sauna.name}`, () =>
-    page.goto(sauna.url, { waitUntil: 'domcontentloaded', timeout: 60_000 }),
-  );
+  // A site that will not load must not stop the other saunas being scraped.
+  let unavailable = null;
+  try {
+    await tracedAwait(`[main] page.goto ${sauna.name}`, () =>
+      page.goto(sauna.url, { waitUntil: 'domcontentloaded', timeout: 60_000 }),
+    );
+  } catch (e) {
+    unavailable = String(e?.message || e);
+  }
   try {
     await tracedAwait(`[main] waitForLoadState networkidle ${sauna.name}`, () =>
       page.waitForLoadState('networkidle', { timeout: 15_000 }),
@@ -1407,11 +1459,13 @@ for (let i = 0; i < saunas.length; i++) {
 
   // Acuity shows this when the business has switched booking off; skip the
   // selector timeouts and say why there is no data.
-  const bookingDisabled = await page
-    .getByText('Online scheduling is not currently available')
-    .count();
-  if (bookingDisabled) {
-    console.warn(`Warning: ${sauna.name} has online booking switched off; nothing to scrape.`);
+  if (!unavailable && (await page.getByText('Online scheduling is not currently available').count())) {
+    unavailable = 'online booking is switched off';
+  }
+  if (unavailable) {
+    console.warn(`Warning: ${sauna.name}: ${unavailable}`);
+    result.errors.push({ stage: 'load', message: unavailable });
+    fs.writeFileSync(path.join(OUTPUT_DIR, `${baseName}.json`), JSON.stringify(result, null, 2), 'utf8');
     await page.close();
     continue;
   }
@@ -1419,7 +1473,7 @@ for (let i = 0; i < saunas.length; i++) {
   try {
     const t0 = Date.now();
     const current = await tracedAwait(`[main] adapter.scrapePeriod current ${sauna.name} (${adapter.key})`, () =>
-      adapter.scrapePeriod(page),
+      adapter.scrapePeriod(page, sauna),
     );
     console.log(
       `Scraping JSON: scraped current period in ${formatMs(Date.now() - t0)} (rawSessions=${(current.sessions || []).length})`,
@@ -1488,7 +1542,7 @@ for (let i = 0; i < saunas.length; i++) {
         });
       }
 
-      const next = await adapter.scrapePeriod(page);
+      const next = await adapter.scrapePeriod(page, sauna);
       console.log(
         `Scraping JSON: scraped ${suffix} period (rawSessions=${(next.sessions || []).length})`,
       );
