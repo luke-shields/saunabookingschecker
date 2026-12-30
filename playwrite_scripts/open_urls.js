@@ -1079,6 +1079,54 @@ const SITE_ADAPTERS = {
       return { periodLabel: periodLabel ? periodLabel.trim() : null, sessions };
     },
   },
+  bookasession: {
+    key: 'bookasession',
+    // bookasession.org is a Next.js app that ships every session instance in
+    // the page's flight data, so read that instead of the calendar markup.
+    async scrapePeriod(page) {
+      const startedAt = Date.now();
+      const slug = new URL(page.url()).pathname.match(/\/l\/([^/]+)/)?.[1];
+      if (!slug) throw new Error(`Not a bookasession location URL: ${page.url()}`);
+
+      const flight = [...(await page.content()).matchAll(/self\.__next_f\.push\(\[1,("(?:[^"\\]|\\.)*")\]\)/g)]
+        .map((m) => JSON.parse(m[1]))
+        .join('');
+      const at = flight.indexOf('{"sessions":[{"id"');
+      const rowStart = flight.lastIndexOf('["$",', at);
+      if (at < 0 || rowStart < 0) throw new Error('bookasession session data not found in page');
+      const rowEnd = flight.indexOf('\n', at);
+      const data = JSON.parse(flight.slice(rowStart, rowEnd < 0 ? undefined : rowEnd))[3];
+
+      const london = new Intl.DateTimeFormat('en-GB', {
+        timeZone: 'Europe/London',
+        year: 'numeric', month: '2-digit', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+      });
+
+      const sessions = data.sessions
+        .flatMap((s) => s.instances || [])
+        .filter((i) =>
+          String(i.location_name || '').toLowerCase().replace(/[^a-z0-9]+/g, '-') === slug &&
+          i.status === 'scheduled' &&
+          !i.isHidden,
+        )
+        .map((i) => {
+          const t = Object.fromEntries(
+            london.formatToParts(new Date(i.start_time)).map((p) => [p.type, p.value]),
+          );
+          const spotsLeft = i.isPrivatelyBooked ? 0 : i.spotsRemaining;
+          return {
+            date: `${t.year}-${t.month}-${t.day}`,
+            time: `${t.hour}:${t.minute}`,
+            spotsLeft,
+            spotsText: i.isPrivatelyBooked ? 'Privately booked' : `${spotsLeft} spaces left`,
+          };
+        });
+
+      console.log(`[bookasession] scrapePeriod done: ${sessions.length} sessions in ${formatMs(Date.now() - startedAt)}`);
+      return { periodLabel: null, sessions };
+    },
+  },
   blackpoolSandsSauna: {
     key: 'blackpoolSandsSauna',
     // FareHarbor's embed renders from a JSON feed; read that directly rather
@@ -1356,6 +1404,17 @@ for (let i = 0; i < saunas.length; i++) {
     periods: [],
     errors: [],
   };
+
+  // Acuity shows this when the business has switched booking off; skip the
+  // selector timeouts and say why there is no data.
+  const bookingDisabled = await page
+    .getByText('Online scheduling is not currently available')
+    .count();
+  if (bookingDisabled) {
+    console.warn(`Warning: ${sauna.name} has online booking switched off; nothing to scrape.`);
+    await page.close();
+    continue;
+  }
 
   try {
     const t0 = Date.now();
